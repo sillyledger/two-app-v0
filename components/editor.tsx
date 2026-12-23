@@ -1,6 +1,6 @@
 "use client"
 
-import { useEditor, EditorContent, Extension, Node, ReactNodeViewRenderer, NodeViewWrapper, NodeViewContent } from "@tiptap/react"
+import { createDocument, useEditor, EditorContent, Extension, Node, ReactNodeViewRenderer, NodeViewWrapper, NodeViewContent } from "@tiptap/react"
 import StarterKit from "@tiptap/starter-kit"
 import Link from "@tiptap/extension-link"
 import Typography from "@tiptap/extension-typography"
@@ -167,12 +167,20 @@ const LinkKeyboardFix = Extension.create({
 
 interface EditorProps {
   content: string
-  onChange: (content: string) => void
+  /**
+   * `byUser` is false when the editor changed the content by itself, such as the empty last
+   * line it adds, or when it shows a version from another device.
+   */
+  onChange: (content: string, byUser: boolean) => void
   onReady?: (focusFn: () => void) => void
   onImageUpload?: (file: File) => Promise<string | null>
   onInsertImageReady?: (fn: (url: string) => void) => void
   editable?: boolean
-  onRemoteUpdate?: (setContentFn: (html: string) => void) => void
+  /**
+   * Hands out what shows a version from another device. It gives the content as the editor
+   * writes it, or null with `unlessComposing` while text is being composed (Chinese, Japanese).
+   */
+  onRemoteUpdate?: (showFn: (html: string, options?: { unlessComposing?: boolean }) => string | null) => void
 }
 
 interface Doc {
@@ -555,6 +563,8 @@ export default function Editor({ content, onChange, onReady, onImageUpload, onIn
   const tableToolbarRef = useRef<HTMLDivElement>(null)
 
   const onImageUploadRef = useRef(onImageUpload)
+  const onChangeRef = useRef(onChange)
+  onChangeRef.current = onChange
   const editorRef = useRef<ReturnType<typeof useEditor>>(null)
   const uploadingRef = useRef(false)
 
@@ -629,8 +639,10 @@ export default function Editor({ content, onChange, onReady, onImageUpload, onIn
     ],
     content,
     editable,
-    onUpdate: ({ editor }) => {
-      if (editable) onChange(editor.getHTML())
+    onUpdate: ({ editor, transaction }) => {
+      // Everything the user does changes the doc in the first transaction. The editor's own
+      // changes are added to one that does not (a click, or getting ready).
+      if (editable) onChangeRef.current(editor.getHTML(), transaction.docChanged)
     },
     onSelectionUpdate: ({ editor }) => {
       if (!editable) {
@@ -858,8 +870,23 @@ export default function Editor({ content, onChange, onReady, onImageUpload, onIn
 
   useEffect(() => {
     if (editor && onRemoteUpdate) {
-      onRemoteUpdate((html: string) => {
-        editor.commands.setContent(html, false)
+      onRemoteUpdate((html, options) => {
+        const { state, view } = editor
+        if (options?.unlessComposing && view.composing) return null
+        const next = createDocument(html, editor.schema)
+        const from = state.doc.content.findDiffStart(next.content)
+        const to = state.doc.content.findDiffEnd(next.content)
+        if (from !== null && to !== null) {
+          // Only what is different is replaced, so the cursor stays where it is.
+          const overlap = Math.max(0, from - Math.min(to.a, to.b))
+          let tr = state.tr.replace(from, to.a + overlap, next.slice(from, to.b + overlap))
+          if (!tr.doc.eq(next)) tr = state.tr.replaceWith(0, state.doc.content.size, next.content)
+          // Not a change made here: nothing to save, and undo does not take it away.
+          view.dispatch(tr.setMeta("preventUpdate", true).setMeta("addToHistory", false))
+        }
+        const shown = editor.getHTML()
+        onChangeRef.current(shown, false)
+        return shown
       })
     }
   }, [editor])

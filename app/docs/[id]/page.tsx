@@ -10,6 +10,7 @@ import { CalendarDays, SignalLow, SignalMedium, SignalHigh, Minus, PanelRight, X
 import type { Doc } from '@/lib/db'
 import { formatDate as formatDateI18n, getUserDatePrefs } from '@/lib/format-date'
 import PusherJS, { type PresenceChannel } from 'pusher-js'
+import { savesFinished, useAutosave } from '@/hooks/use-autosave'
 
 interface Folder {
   id: string
@@ -189,10 +190,30 @@ export default function DocPage() {
   const [openTaskMenuId, setOpenTaskMenuId] = useState<number | null>(null)
   const taskMenuRef = useRef<HTMLDivElement>(null)
 
-  // Track whether the user is actively typing so we don't overwrite mid-keystroke
-  const isTypingRef = useRef(false)
-  const typingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const remoteUpdateRef = useRef<((html: string) => void) | null>(null)
+  // The DB is the single source of truth for both loading and saving,
+  // shared or private — identical path either way. A PUT with content
+  // writes that content, no conditions. Two people editing at once = last
+  // save wins; that's accepted. Only what the user changed is saved.
+  const onSavedRef = useRef<() => void>(() => {})
+  const autosave = useAutosave(`/api/docs/${docId}`, {
+    onStart: () => setSaveStatus('saving'),
+    onAnswer: () => {
+      setSaveStatus('saved')
+      setLastSaved(new Date().toISOString())
+    },
+    onSaved: () => onSavedRef.current(),
+  })
+  const remoteUpdateRef = useRef<((html: string, options?: { unlessComposing?: boolean }) => string | null) | null>(null)
+  const isShowingRef = useRef(false)
+  // Shows a version that did not come from typing here. Gives the content as the
+  // editor writes it, or null when it could not be shown now.
+  const showInEditor = (html: string, options?: { unlessComposing?: boolean }) => {
+    if (!remoteUpdateRef.current) return html
+    isShowingRef.current = true
+    const shown = remoteUpdateRef.current(html, options)
+    isShowingRef.current = false
+    return shown
+  }
   // Who else is currently viewing this doc — presence only, via a plain
   // Pusher presence channel. Never carries document content.
   const [presenceMembers, setPresenceMembers] = useState<{ id: string; name: string }[]>([])
@@ -270,6 +291,9 @@ export default function DocPage() {
   // ─── Auth + doc fetch in parallel ────────────────────────────────────────
   useEffect(() => {
     if (!docId) return
+    // Another doc may be asked for before this one is here
+    let isGone = false
+    const saver = autosave.current
     setDoc(null)
     setTitle('')
     setContent('')
@@ -277,10 +301,11 @@ export default function DocPage() {
     console.time('[TWO] parallel fetch total')
 
     const authPromise = fetch('/api/auth/me').then(res => res.ok ? res.json() : null)
-    const docPromise = fetch(`/api/docs/${docId}`).then(async res => ({ status: res.status, data: await res.json() }))
+    const docPromise = savesFinished(`/api/docs/${docId}`).then(() => fetch(`/api/docs/${docId}`)).then(async res => ({ status: res.status, data: await res.json() }))
 
     Promise.all([authPromise, docPromise]).then(([authData, { status: docStatus, data: docData }]) => {
       console.timeEnd('[TWO] parallel fetch total')
+      if (isGone) return
 
       if (authData?.user) {
         setIsLoggedIn(true)
@@ -328,8 +353,10 @@ export default function DocPage() {
       }
 
       const data: Doc = docData
+      saver?.loaded({ title: data.title || '', content: data.content || '' }, { color: data.color ?? 'yellow' })
+      onSavedRef.current()
       setDoc(data)
-      setTitle(data.title)
+      setTitle(data.title || '')
       openTab(docId, data.title || 'Untitled')
       updateTabTitle(docId, data.title || 'Untitled')
       setContent(data.content || '')
@@ -352,11 +379,69 @@ export default function DocPage() {
         }).catch(() => {})
       }
     })
+
+    return () => { isGone = true }
   }, [docId])
 
   // ─── Pusher: listen for updates from other devices ───────────────────────
   useEffect(() => {
     if (!docId || !isLoggedIn) return
+
+    // The server may have something this page does not show yet
+    let isBehind = false
+    let isReading = false
+    let isGone = false
+    let timer: ReturnType<typeof setTimeout> | null = null
+
+    // Reads the doc again. Something typed here is saved first (autosave then calls
+    // this again), and never replaced while it is not.
+    const receive = async () => {
+      isBehind = true
+      const saver = autosave.current
+      const wait = saver?.quietIn ?? null
+      if (!saver || wait === null || isReading || isGone) return
+      if (timer) clearTimeout(timer)
+      timer = null
+      if (wait > 0) {
+        timer = setTimeout(receive, wait)
+        return
+      }
+
+      isReading = true
+      isBehind = false
+      const changes = saver.changes
+      const data: Doc | null = await fetch(`/api/docs/${docId}`).then(res => res.json()).catch(() => null)
+      isReading = false
+      if (isGone) return
+      if (!data || (data as any).error) {
+        // No connection: with the next message, or when the tab is shown again
+        isBehind = true
+        return
+      }
+      // Typed or saved meanwhile: this version is from before that
+      if (saver.changes !== changes) return receive()
+
+      const version = { title: data.title || '', content: data.content || '' }
+      if (!saver.has(version)) {
+        // Same code path for every doc, shared or private: apply whatever
+        // the server now has. Two people editing at once = last save
+        // wins — that's accepted here.
+        const shown = showInEditor(version.content, { unlessComposing: true })
+        if (shown === null) {
+          isBehind = true
+          timer = setTimeout(receive, 1000)
+          return
+        }
+        saver.loaded(version)
+        saver.tidied(shown)
+        setContent(shown)
+        setTitle(version.title)
+        updateTabTitle(docId, version.title || 'Untitled')
+      }
+      setLastSaved(data.updated_at ?? null)
+      if (isBehind) receive()
+    }
+    onSavedRef.current = () => { if (isBehind) receive() }
 
     const pusher = new PusherJS(process.env.NEXT_PUBLIC_PUSHER_KEY!, {
       cluster: process.env.NEXT_PUBLIC_PUSHER_CLUSTER!,
@@ -364,28 +449,18 @@ export default function DocPage() {
 
     const channel = pusher.subscribe(`doc-${docId}`)
 
-    channel.bind('updated', () => {
-      if (isTypingRef.current) return
-      fetch(`/api/docs/${docId}`)
-        .then(res => res.json())
-        .then((data: Doc) => {
-          if (data.error) return
-          // Same code path for every doc, shared or private: apply whatever
-          // the server now has. Two people editing at once = last save
-          // wins — that's accepted here.
-          if (remoteUpdateRef.current) {
-            remoteUpdateRef.current(data.content || '')
-          } else {
-            setContent(data.content || '')
-          }
-          setTitle(data.title || '')
-          setLastSaved(data.updated_at ?? null)
-          updateTabTitle(docId, data.title || 'Untitled')
-        })
-        .catch(() => {})
-    })
+    channel.bind('updated', receive)
+    // Messages are not kept: what came before the first or while there was no
+    // connection is read after connecting, and on coming back to the tab
+    channel.bind('pusher:subscription_succeeded', receive)
+    const onVisibility = () => { if (document.visibilityState === 'visible') receive() }
+    document.addEventListener('visibilitychange', onVisibility)
 
     return () => {
+      isGone = true
+      if (timer) clearTimeout(timer)
+      onSavedRef.current = () => {}
+      document.removeEventListener('visibilitychange', onVisibility)
       channel.unbind_all()
       pusher.unsubscribe(`doc-${docId}`)
       pusher.disconnect()
@@ -431,66 +506,6 @@ export default function DocPage() {
   }, [docId, isLoggedIn, !!(doc as any)?.workspace_id])
 
   useEffect(() => { resizeTitle() }, [title])
-
-  // The DB is the single source of truth for both loading and saving,
-  // shared or private — identical path either way. A PUT with content
-  // writes that content, no conditions. Two people editing at once = last
-  // save wins; that's accepted.
-  const handleSave = useCallback(async (latestTitle: string, latestContent: string, latestDoc: Doc | null) => {
-    if (!isLoggedIn) return
-    setSaveStatus('saving')
-    const res = await fetch(`/api/docs/${docId}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        title: latestTitle,
-        content: latestContent,
-        color: latestDoc?.color ?? 'yellow',
-      }),
-    })
-    if (!res.ok) {
-      console.error(`[handleSave] Save FAILED for doc ${docId}: HTTP ${res.status}`)
-    }
-    setSaveStatus('saved')
-    setLastSaved(new Date().toISOString())
-  }, [docId, isLoggedIn])
-
-  const pendingSaveRef = useRef<{ title: string; content: string; doc: Doc | null } | null>(null)
-
-  useEffect(() => {
-    if (!doc || !isLoggedIn) return
-
-    // Mark user as typing; clear after 2s of inactivity
-    isTypingRef.current = true
-    if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current)
-    typingTimeoutRef.current = setTimeout(() => {
-      isTypingRef.current = false
-    }, 2000)
-
-    pendingSaveRef.current = { title, content, doc }
-    const timer = setTimeout(() => {
-      handleSave(title, content, doc)
-      pendingSaveRef.current = null
-    }, 1000)
-    return () => clearTimeout(timer)
-  }, [title, content])
-
-  useEffect(() => {
-    const flush = () => {
-      const pending = pendingSaveRef.current
-      if (!pending) return
-      fetch(`/api/docs/${docId}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ title: pending.title, content: pending.content, color: pending.doc?.color ?? 'yellow' }),
-        keepalive: true,
-      }).catch(() => {})
-      pendingSaveRef.current = null
-    }
-    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flush() })
-    window.addEventListener('beforeunload', flush)
-    return () => window.removeEventListener('beforeunload', flush)
-  }, [docId])
 
   const handlePriorityChange = async (value: Priority) => {
     setPriority(value)
@@ -790,9 +805,16 @@ export default function DocPage() {
             onToggleSplitView={handleToggleSplitView}
             presenceMembers={presenceMembers}
             onRestore={(newTitle, newContent) => {
+              // The server has the restored version already. Something typed just
+              // before may still arrive after it: then it is saved once more.
+              const saver = autosave.current
+              const isOnServer = saver?.quietIn != null
+              const shown = showInEditor(newContent) ?? newContent
+              if (isOnServer) saver?.loaded({ title: newTitle, content: newContent })
+              else saver?.edited({ title: newTitle, content: newContent })
+              saver?.tidied(shown)
               setTitle(newTitle)
-              if (remoteUpdateRef.current) remoteUpdateRef.current(newContent)
-              else setContent(newContent)
+              setContent(shown)
               updateTabTitle(docId, newTitle || 'Untitled')
             }}
           />
@@ -802,7 +824,7 @@ export default function DocPage() {
               <textarea
                 ref={titleRef}
                 value={title}
-                onChange={(e) => { if (!isLoggedIn) return; setTitle(e.target.value); resizeTitle(); updateTabTitle(docId, e.target.value || 'Untitled') }}
+                onChange={(e) => { if (!isLoggedIn) return; setTitle(e.target.value); autosave.current?.edited({ title: e.target.value }); resizeTitle(); updateTabTitle(docId, e.target.value || 'Untitled') }}
                 onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); editorFocusRef.current?.() } }}
                 placeholder="Untitled"
                 rows={1}
@@ -867,7 +889,12 @@ export default function DocPage() {
                 <Editor
                   content={content}
                   editable={isLoggedIn}
-                  onChange={(newContent) => { if (!isLoggedIn) return; setContent(newContent) }}
+                  onChange={(newContent, byUser) => {
+                    if (!isLoggedIn || isShowingRef.current) return
+                    setContent(newContent)
+                    if (byUser) autosave.current?.edited({ content: newContent })
+                    else autosave.current?.tidied(newContent)
+                  }}
                   onReady={(focusFn) => { editorFocusRef.current = focusFn }}
                   onImageUpload={handleImageUpload}
                   onInsertImageReady={(fn) => { insertImageRef.current = fn }}

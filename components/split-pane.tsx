@@ -4,6 +4,7 @@ import { useEffect, useState, useCallback, useRef } from 'react'
 import type { ReactNode } from 'react'
 import { X, CalendarDays, Minus, SignalLow, SignalMedium, SignalHigh } from 'lucide-react'
 import Editor from '@/components/editor'
+import { savesFinished, useAutosave } from '@/hooks/use-autosave'
 import type { Doc } from '@/lib/db'
 import { formatDate as formatDateI18n, getUserDatePrefs } from '@/lib/format-date'
 
@@ -69,9 +70,13 @@ export default function SplitPane({ type, id, onClose }: SplitPaneProps) {
   const titleRef = useRef<HTMLTextAreaElement>(null)
   const editorFocusRef = useRef<(() => void) | null>(null)
   const insertImageRef = useRef<((url: string) => void) | null>(null)
-  const remoteUpdateRef = useRef<((html: string) => void) | null>(null)
-  const isTypingRef = useRef(false)
-  const typingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const url = type === 'doc' ? `/api/docs/${itemId}` : `/api/notes/${itemId}`
+  // Only what the user changed is saved, always to the item it was typed in
+  const autosave = useAutosave(url, {
+    onStart: () => setSaveStatus('saving'),
+    onAnswer: () => setSaveStatus('saved'),
+    onSaved: () => {},
+  })
   const loaded = type === 'doc' ? !!doc : !!note
 
   const resizeTitle = () => {
@@ -83,6 +88,9 @@ export default function SplitPane({ type, id, onClose }: SplitPaneProps) {
 
   useEffect(() => {
     if (!itemId) return
+    // Another item may be asked for before this one is here
+    let isGone = false
+    const saver = autosave.current
     setDoc(null)
     setNote(null)
     setTitle('')
@@ -91,11 +99,12 @@ export default function SplitPane({ type, id, onClose }: SplitPaneProps) {
     setHeaderPriorityOpen(false)
     setUserName(null)
     setDocLabels([])
-    const endpoint = type === 'doc' ? `/api/docs/${itemId}` : `/api/notes/${itemId}`
-    fetch(endpoint)
+    savesFinished(url)
+      .then(() => fetch(url))
       .then(res => res.json())
       .then((data: Doc | Note) => {
-        if ((data as any).error) return
+        if (isGone || (data as any).error) return
+        saver?.loaded({ title: data.title || '', content: data.content || '' })
         if (type === 'doc') setDoc(data as Doc)
         else setNote(data as Note)
         setTitle(data.title || '')
@@ -109,9 +118,10 @@ export default function SplitPane({ type, id, onClose }: SplitPaneProps) {
         .catch(() => setUserName(null))
       fetch(`/api/docs/${itemId}/labels`)
         .then(r => r.json())
-        .then(d => { if (Array.isArray(d)) setDocLabels(d) })
+        .then(d => { if (Array.isArray(d) && !isGone) setDocLabels(d) })
         .catch(() => {})
     }
+    return () => { isGone = true }
   }, [itemId, type])
 
   // Close the priority dropdown on outside click
@@ -134,38 +144,6 @@ export default function SplitPane({ type, id, onClose }: SplitPaneProps) {
   }
 
   useEffect(() => { resizeTitle() }, [title])
-
-  const handleSave = useCallback(async (latestTitle: string, latestContent: string) => {
-    if (type === 'doc') {
-      setSaveStatus('saving')
-      const res = await fetch(`/api/docs/${itemId}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ title: latestTitle, content: latestContent }),
-      })
-      if (!res.ok) {
-        console.error(`[handleSave] Save FAILED for doc ${itemId}: HTTP ${res.status}`)
-      }
-      setSaveStatus('saved')
-    } else {
-      setSaveStatus('saving')
-      await fetch(`/api/notes/${itemId}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ title: latestTitle, content: latestContent }),
-      })
-      setSaveStatus('saved')
-    }
-  }, [itemId, type])
-
-  useEffect(() => {
-    if (!loaded) return
-    isTypingRef.current = true
-    if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current)
-    typingTimeoutRef.current = setTimeout(() => { isTypingRef.current = false }, 2000)
-    const timer = setTimeout(() => { handleSave(title, content) }, 1000)
-    return () => clearTimeout(timer)
-  }, [title, content])
 
   const handleImageUpload = useCallback(async (file: File): Promise<string | null> => {
     if (file.size > 5 * 1024 * 1024) return null
@@ -210,7 +188,7 @@ export default function SplitPane({ type, id, onClose }: SplitPaneProps) {
         <textarea
           ref={titleRef}
           value={title}
-          onChange={(e) => { setTitle(e.target.value); resizeTitle() }}
+          onChange={(e) => { setTitle(e.target.value); autosave.current?.edited({ title: e.target.value }); resizeTitle() }}
           onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); editorFocusRef.current?.() } }}
           placeholder="Untitled"
           rows={1}
@@ -273,11 +251,14 @@ export default function SplitPane({ type, id, onClose }: SplitPaneProps) {
         <Editor
           content={content}
           editable={true}
-          onChange={(newContent) => { setContent(newContent) }}
+          onChange={(newContent, byUser) => {
+            setContent(newContent)
+            if (byUser) autosave.current?.edited({ content: newContent })
+            else autosave.current?.tidied(newContent)
+          }}
           onReady={(focusFn) => { editorFocusRef.current = focusFn }}
           onImageUpload={handleImageUpload}
           onInsertImageReady={(fn) => { insertImageRef.current = fn }}
-          onRemoteUpdate={(fn) => { remoteUpdateRef.current = fn }}
         />
       </div>
     </div>
